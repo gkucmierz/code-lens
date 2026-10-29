@@ -6,6 +6,16 @@ import { scanDirectoryFiles, parseFileSymbols } from './src/core/parser.js';
 import { buildCallGraph } from './src/core/graph.js';
 import { analyzeGraph } from './src/core/analyzer.js';
 
+let localSealPlugin = null;
+try {
+  ({ localSealPlugin } = await import('@gkucmierz/local-seal/vite'));
+} catch {
+  const localVitePath = path.resolve(process.cwd(), '../local-seal/src/vite.js');
+  if (fs.existsSync(localVitePath)) {
+    ({ localSealPlugin } = await import(localVitePath));
+  }
+}
+
 let dportPort = 42880;
 try {
   const { getDeterministicPort } = await import('@gkucmierz/dport');
@@ -19,12 +29,18 @@ try {
 let defaultScanPath = process.cwd();
 
 export default defineConfig({
+  resolve: {
+    alias: fs.existsSync(path.resolve(process.cwd(), '../nano-ui/src/style.css'))
+      ? { '@gkucmierz/nano-ui/style.css': path.resolve(process.cwd(), '../nano-ui/src/style.css') }
+      : {}
+  },
   server: {
     port: dportPort,
     strictPort: false
   },
   plugins: [
     vue(),
+    ...(localSealPlugin ? [localSealPlugin({ protectDevServer: true, protectPaths: ['/api'] })] : []),
     {
       name: 'code-lens-api',
       configureServer(server) {
