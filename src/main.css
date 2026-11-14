@@ -1,0 +1,45 @@
+/* Code Lens - Main Stylesheet (Integrated with @gkucmierz/nano-ui) */
+
+@import '@gkucmierz/nano-ui/style.css';
+
+/* ==========================================================================
+   Base Layout & Viewport Sizing
+   ========================================================================== */
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--nano-bg-app, #09090b);
+  color: var(--nano-text-main, #f8fafc);
+}
+
+/* ==========================================================================
+   Typography & Helper Utilities
+   ========================================================================== */
+.font-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+}
+
+.font-bold {
+  font-weight: 700 !important;
+}
+
+.text-muted {
+  color: var(--nano-text-muted, #94a3b8) !important;
+}
+
+.text-danger {
+  color: var(--nano-state-danger, #f87171) !important;
+}
+
+.text-success {
+  color: var(--nano-state-success, #4ade80) !important;
+}
+
+.text-warning {
+  color: var(--nano-state-warning, #facc15) !important;
+}
