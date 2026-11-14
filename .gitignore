@@ -6,3 +6,4 @@ dist
 # Misc
 code-recipes
 .local-seal-secret
+.dashboard-app
