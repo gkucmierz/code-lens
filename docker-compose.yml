@@ -1,0 +1,17 @@
+name: code-lens
+
+services:
+  code-lens:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: code-lens
+    restart: unless-stopped
+    expose:
+      - "80"
+    networks:
+      - npm_public
+
+networks:
+  npm_public:
+    external: true

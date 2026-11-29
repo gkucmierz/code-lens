@@ -1,0 +1,30 @@
+name: Build and Deploy (code-lens)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: self-hosted-pl
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Wait for internal @gkucmierz/* packages in Gitea Registry
+        uses: gkucmierz/ci-workflows/wait-for-deps@main
+        with:
+          timeout_sec: '180'
+          interval_sec: '5'
+
+      - name: Zero-downtime hot-swap deploy on PL server (topton)
+        uses: gkucmierz/ci-workflows/zero-downtime-swap@main
+        with:
+          container_name: code-lens
+          hot_swap_static: 'true'
+          healthcheck_url: 'https://code-lens.7u.pl/'
+          expected_runner_node: 'pl'
+          private_registry_token: ${{ secrets.LOCAL_PACKAGE_REGISTRY || secrets.GITEA_TOKEN || github.token }}

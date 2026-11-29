@@ -16,10 +16,12 @@ try {
   }
 }
 
+import { is } from '@gkucmierz/utils';
+
 let dportPort = 42880;
 try {
   const { getDeterministicPort } = await import('@gkucmierz/dport');
-  if (typeof getDeterministicPort === 'function') {
+  if (is(getDeterministicPort, Function)) {
     dportPort = getDeterministicPort('code-lens');
   }
 } catch {

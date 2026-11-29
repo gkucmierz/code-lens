@@ -1,0 +1,14 @@
+node_modules
+dist
+.git
+.gitea
+.agents
+.agent
+AGENTS.md
+agents.md
+code-recipes
+.local-seal-secret
+.dashboard-app
+.ecosystem-governance
+!vendor-tarballs
+!vendor-tarballs/**

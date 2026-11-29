@@ -7,3 +7,5 @@ dist
 code-recipes
 .local-seal-secret
 .dashboard-app
+.ecosystem-governance
+public/self-graph.json
