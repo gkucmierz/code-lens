@@ -13,17 +13,36 @@ const selectedNode = ref(null);
 const searchQuery = ref('');
 const filterType = ref('all'); // 'all' | 'function' | 'component' | 'class'
 
-// Fetch status and trigger initial scan
+// Fetch status and trigger initial scan (falls back to static /self-graph.json on public Nginx showcase)
+const loadStaticSnapshot = async () => {
+  const snapRes = await fetch('/self-graph.json', { headers: { Accept: 'application/json' } });
+  if (!snapRes.ok) throw new Error(`HTTP ${snapRes.status}`);
+  const snap = await snapRes.json();
+  scanPath.value = snap.path || './src';
+  graphData.value = snap.graph || { nodes: [], edges: [], stats: {} };
+  analysisData.value = snap.analysis || { stats: {}, cycles: [], deadCode: { deadNodes: [], deadRatio: 0 } };
+  errorMsg.value = '';
+};
+
 const init = async () => {
   try {
     const res = await sealFetch('/api/status');
+    const contentType = res.headers.get('content-type') || '';
+    if (!res.ok || !contentType.includes('application/json')) {
+      await loadStaticSnapshot();
+      return;
+    }
     const data = await res.json();
     if (data.defaultScanPath) {
       scanPath.value = data.defaultScanPath;
       await runScan();
     }
   } catch (err) {
-    errorMsg.value = 'Nie udało się połączyć z API Code Lens: ' + err.message;
+    try {
+      await loadStaticSnapshot();
+    } catch {
+      errorMsg.value = 'Nie udało się połączyć z API Code Lens: ' + err.message;
+    }
   }
 };
 
