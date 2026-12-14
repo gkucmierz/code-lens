@@ -1,79 +1,183 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { sealFetch } from '@gkucmierz/local-seal/client';
+import { NanoSelect, NanoSwitch, NanoModal, useTheme } from '@gkucmierz/nano-ui';
+import HealthOverview from './components/HealthOverview.vue';
+import DagGraphCanvas from './components/DagGraphCanvas.vue';
+import CodeInspectorPanel from './components/CodeInspectorPanel.vue';
 
-const scanPath = ref('');
+const { isDark, toggleTheme } = useTheme();
+
+const isLiveMode = ref(false);
+const availableProjects = ref([]);
+const selectedProject = ref('code-lens');
+const customPath = ref('');
+const withCoverage = ref(false);
 const isLoading = ref(false);
 const errorMsg = ref('');
-const activeTab = ref('graph'); // 'graph' | 'deadCode' | 'cycles' | 'metrics'
+const activeTab = ref('overview'); // 'overview' | 'dag' | 'symbols' | 'quality' | 'audit'
+const showHelpModal = ref(false);
 
+const reportMeta = ref({});
 const graphData = ref({ nodes: [], edges: [], stats: {} });
-const analysisData = ref({ stats: {}, cycles: [], deadCode: { deadNodes: [], deadRatio: 0 } });
-const selectedNode = ref(null);
-const searchQuery = ref('');
-const filterType = ref('all'); // 'all' | 'function' | 'component' | 'class'
+const moduleGraphData = ref({ nodes: [], edges: [], layers: [], maxLayer: 0, stats: {} });
+const analysisData = ref({
+  stats: {},
+  health: { score: 0, grade: '—', pillars: [] },
+  cycles: [],
+  moduleCycles: [],
+  symbolCycles: [],
+  deadCode: { deadNodes: [], orphanFiles: [], deadRatio: 0 },
+  duplicates: { blocks: [], totalBlocks: 0, duplicationPct: 0 },
+  hygieneIssues: [],
+  coverage: { available: false, summary: null, byFile: {} },
+  testPairing: { testFilesCount: 0, pairedSourceFiles: 0, totalSourceFiles: 0, testPairingPct: 0 },
+  fileMetrics: [],
+  hotspots: []
+});
+const staticSources = ref({});
 
-// Fetch status and trigger initial scan (falls back to static /self-graph.json on public Nginx showcase)
+const selectedFile = ref('');
+const selectedSymbol = ref(null);
+const sourceCode = ref('');
+const sourceLoading = ref(false);
+const symbolSearch = ref('');
+const symbolTypeFilter = ref('all');
+const qualitySortKey = ref('hotspotScore');
+const qualitySortDir = ref(-1);
+
+const projectOptions = computed(() =>
+  availableProjects.value.map((p) => ({ label: p, value: p }))
+);
+
+const applyReportPayload = (data) => {
+  reportMeta.value = data.meta || {};
+  graphData.value = data.graph || { nodes: [], edges: [], stats: {} };
+  moduleGraphData.value = data.moduleGraph || { nodes: [], edges: [], layers: [], maxLayer: 0, stats: {} };
+  analysisData.value = data.analysis || analysisData.value;
+  if (data.sources) staticSources.value = data.sources;
+  selectedFile.value = '';
+  selectedSymbol.value = null;
+  sourceCode.value = '';
+  errorMsg.value = '';
+};
+
 const loadStaticSnapshot = async () => {
+  isLiveMode.value = false;
   const snapRes = await fetch('/self-graph.json', { headers: { Accept: 'application/json' } });
   if (!snapRes.ok) throw new Error(`HTTP ${snapRes.status}`);
   const snap = await snapRes.json();
-  scanPath.value = snap.path || './src';
-  graphData.value = snap.graph || { nodes: [], edges: [], stats: {} };
-  analysisData.value = snap.analysis || { stats: {}, cycles: [], deadCode: { deadNodes: [], deadRatio: 0 } };
-  errorMsg.value = '';
-};
-
-const init = async () => {
-  try {
-    const res = await sealFetch('/api/status');
-    const contentType = res.headers.get('content-type') || '';
-    if (!res.ok || !contentType.includes('application/json')) {
-      await loadStaticSnapshot();
-      return;
-    }
-    const data = await res.json();
-    if (data.defaultScanPath) {
-      scanPath.value = data.defaultScanPath;
-      await runScan();
-    }
-  } catch (err) {
-    try {
-      await loadStaticSnapshot();
-    } catch {
-      errorMsg.value = 'Nie udało się połączyć z API Code Lens: ' + err.message;
-    }
-  }
+  selectedProject.value = snap.project || 'code-lens';
+  availableProjects.value = [selectedProject.value];
+  applyReportPayload(snap);
 };
 
 const runScan = async () => {
-  if (!scanPath.value) return;
+  if (!isLiveMode.value) {
+    await loadStaticSnapshot();
+    return;
+  }
   isLoading.value = true;
   errorMsg.value = '';
-  selectedNode.value = null;
-
   try {
-    const res = await sealFetch(`/api/scan?path=${encodeURIComponent(scanPath.value)}`);
+    const params = new URLSearchParams();
+    if (customPath.value.trim()) params.set('path', customPath.value.trim());
+    else if (selectedProject.value) params.set('project', selectedProject.value);
+    if (withCoverage.value) params.set('coverage', '1');
+
+    const res = await sealFetch(`/api/scan?${params.toString()}`);
     if (!res.ok) {
-      const err = await res.json();
+      const err = await res.json().catch(() => ({}));
       throw new Error(err.error || `HTTP ${res.status}`);
     }
     const data = await res.json();
-    graphData.value = data.graph;
-    analysisData.value = data.analysis;
+    applyReportPayload(data);
   } catch (err) {
-    errorMsg.value = 'Błąd analizy: ' + err.message;
+    errorMsg.value = `Błąd analizy: ${err.message}`;
   } finally {
     isLoading.value = false;
   }
 };
 
-// Filtered nodes
-const filteredNodes = computed(() => {
-  const q = searchQuery.value.toLowerCase().trim();
-  const ft = filterType.value;
+const loadFileSource = async (relFile) => {
+  if (!relFile) {
+    sourceCode.value = '';
+    return;
+  }
+  if (!isLiveMode.value) {
+    sourceCode.value = staticSources.value[relFile] || '';
+    return;
+  }
+  sourceLoading.value = true;
+  try {
+    const params = new URLSearchParams({ file: relFile });
+    if (customPath.value.trim()) params.set('path', customPath.value.trim());
+    else if (selectedProject.value) params.set('project', selectedProject.value);
 
-  return graphData.value.nodes.filter(node => {
+    const res = await sealFetch(`/api/file?${params.toString()}`);
+    if (!res.ok) {
+      sourceCode.value = '';
+      return;
+    }
+    const data = await res.json();
+    sourceCode.value = data.content || '';
+  } catch {
+    sourceCode.value = '';
+  } finally {
+    sourceLoading.value = false;
+  }
+};
+
+const handleSelectFile = (file, switchToDag = false) => {
+  selectedSymbol.value = null;
+  selectedFile.value = file;
+  if (switchToDag) activeTab.value = 'dag';
+  loadFileSource(file);
+};
+
+const handleSelectSymbol = (node) => {
+  selectedSymbol.value = node;
+  selectedFile.value = node?.file || '';
+  if (node?.file) loadFileSource(node.file);
+};
+
+const handleSelectSymbolId = (symId) => {
+  const found = graphData.value.nodes.find((n) => n.id === symId);
+  if (found) handleSelectSymbol(found);
+};
+
+const clearInspector = () => {
+  selectedFile.value = '';
+  selectedSymbol.value = null;
+  sourceCode.value = '';
+};
+
+const activeFileMetric = computed(() => {
+  const f = selectedFile.value;
+  if (!f) return null;
+  return (analysisData.value.fileMetrics || []).find((m) => m.file === f) || null;
+});
+
+const activeModuleNode = computed(() => {
+  const f = selectedFile.value;
+  if (!f) return null;
+  return (moduleGraphData.value.nodes || []).find((n) => n.file === f) || null;
+});
+
+const selectedInEdges = computed(() => {
+  if (!selectedSymbol.value) return [];
+  return graphData.value.edges.filter((e) => e.to === selectedSymbol.value.id);
+});
+
+const selectedOutEdges = computed(() => {
+  if (!selectedSymbol.value) return [];
+  return graphData.value.edges.filter((e) => e.from === selectedSymbol.value.id);
+});
+
+const filteredSymbols = computed(() => {
+  const q = symbolSearch.value.toLowerCase().trim();
+  const ft = symbolTypeFilter.value;
+  return (graphData.value.nodes || []).filter((node) => {
     if (ft !== 'all' && node.type !== ft) return false;
     if (!q) return true;
     return (
@@ -83,319 +187,453 @@ const filteredNodes = computed(() => {
   });
 });
 
-// Selected node incoming and outgoing edges
-const selectedInEdges = computed(() => {
-  if (!selectedNode.value) return [];
-  return graphData.value.edges.filter(e => e.to === selectedNode.value.id);
+const sortedQualityRows = computed(() => {
+  const rows = [...(analysisData.value.fileMetrics || [])];
+  const key = qualitySortKey.value;
+  const dir = qualitySortDir.value;
+  rows.sort((a, b) => {
+    const va = a[key] ?? -1;
+    const vb = b[key] ?? -1;
+    if (key === 'file') return String(va).localeCompare(String(vb)) * dir;
+    return (Number(va) - Number(vb)) * dir;
+  });
+  return rows;
 });
 
-const selectedOutEdges = computed(() => {
-  if (!selectedNode.value) return [];
-  return graphData.value.edges.filter(e => e.from === selectedNode.value.id);
+const toggleQualitySort = (key) => {
+  if (qualitySortKey.value === key) {
+    qualitySortDir.value = -qualitySortDir.value;
+  } else {
+    qualitySortKey.value = key;
+    qualitySortDir.value = key === 'file' ? 1 : -1;
+  }
+};
+
+const auditBadgeCount = computed(() =>
+  (analysisData.value.cycles?.length || 0) +
+  (analysisData.value.deadCode?.deadNodes?.length || 0) +
+  (analysisData.value.duplicates?.totalBlocks || 0)
+);
+
+const onProjectSelect = (val) => {
+  selectedProject.value = val;
+  customPath.value = '';
+  runScan();
+};
+
+const onKeydown = (e) => {
+  if (e.defaultPrevented) return;
+  const tag = e.target?.tagName?.toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || e.target?.isContentEditable) return;
+
+  if (e.key === 'Escape' && showHelpModal.value) {
+    showHelpModal.value = false;
+  } else if (e.key === '?') {
+    e.preventDefault();
+    showHelpModal.value = !showHelpModal.value;
+  } else if (e.key === 't' || e.key === 'T') {
+    toggleTheme();
+  }
+};
+
+const init = async () => {
+  try {
+    const res = await sealFetch('/api/status');
+    const ct = res.headers.get('content-type') || '';
+    if (!res.ok || !ct.includes('application/json')) {
+      await loadStaticSnapshot();
+      return;
+    }
+    const data = await res.json();
+    isLiveMode.value = true;
+    availableProjects.value = Array.isArray(data.projects) && data.projects.length > 0
+      ? data.projects
+      : [data.defaultProject || 'code-lens'];
+    selectedProject.value = data.defaultProject || availableProjects.value[0];
+    await runScan();
+  } catch (err) {
+    try {
+      await loadStaticSnapshot();
+    } catch {
+      errorMsg.value = `Nie udało się załadować danych Code Lens: ${err.message}`;
+    }
+  }
+};
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeydown);
+  init();
 });
 
-const selectNode = (node) => {
-  selectedNode.value = node;
-};
-
-const clearSelection = () => {
-  selectedNode.value = null;
-};
-
-onMounted(init);
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown);
+});
 </script>
 
 <template>
   <div class="code-lens-app">
-    <!-- Header Bar -->
+    <!-- Top Header -->
     <header class="app-header">
-      <div class="brand">
-        <div class="brand-logo">🔍</div>
-        <div class="brand-title">
-          <span class="brand-name">Code Lens</span>
-          <span class="nano-badge nano-badge-info">AST & Call Graph</span>
-        </div>
-      </div>
+      <a class="brand" href="/" @click.prevent="activeTab = 'overview'">
+        <svg class="brand-svg" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="11" cy="11" r="7" />
+          <path d="M21 21l-4.35-4.35" />
+          <path d="M8.5 11h5M11 8.5v5" />
+        </svg>
+        <span class="brand-name">Code Lens</span>
+        <span class="version-pill font-mono">v2</span>
+      </a>
 
-      <!-- Path Scanner Input -->
-      <div class="nano-input-group scan-bar">
+      <!-- Project Switcher & Scan Controls -->
+      <div class="scan-controls">
+        <div v-if="isLiveMode && projectOptions.length > 0" class="project-select-wrap">
+          <NanoSelect
+            :model-value="selectedProject"
+            :options="projectOptions"
+            size="sm"
+            placeholder="Projekt workspace..."
+            @update:model-value="onProjectSelect"
+          />
+        </div>
         <input
-          v-model="scanPath"
+          v-if="isLiveMode"
+          v-model="customPath"
           type="text"
-          class="nano-input font-mono"
-          placeholder="Ścieżka do skanowania (np. ./src lub /sciezka/do/projektu)"
+          class="nano-input path-input font-mono"
+          placeholder="Lub ścieżka (np. lol-inspector/agent)"
           @keyup.enter="runScan"
         />
+        <label v-if="isLiveMode" class="cov-toggle">
+          <NanoSwitch v-model="withCoverage" size="sm" />
+          <span>Pokrycie V8</span>
+        </label>
         <button
-          class="nano-btn nano-btn-primary"
+          v-if="isLiveMode"
+          type="button"
+          class="hdr-btn hdr-btn-primary"
           :disabled="isLoading"
           @click="runScan"
         >
-          {{ isLoading ? 'Analizowanie...' : 'Skanuj' }}
+          {{ isLoading ? 'Skan…' : 'Skanuj' }}
         </button>
+        <span v-else class="static-pill font-mono">Showcase: {{ selectedProject }}</span>
       </div>
 
-      <!-- Docked Navigation Tabs (Rule 5: Docked Segmented Tabs) -->
-      <nav class="nano-tabs">
-        <button
-          class="nano-tab"
-          :class="{ 'is-active': activeTab === 'graph' }"
-          @click="activeTab = 'graph'"
-        >
-          Graf Wywołań
-          <span class="nano-badge">{{ graphData.nodes.length }}</span>
+      <!-- Navigation Tabs -->
+      <nav class="nav-tabs">
+        <button type="button" class="nav-tab" :class="{ active: activeTab === 'overview' }" @click="activeTab = 'overview'">
+          Zdrowie
+          <span class="tab-badge font-mono">{{ analysisData.health?.score ?? 0 }}</span>
         </button>
-        <button
-          class="nano-tab"
-          :class="{ 'is-active': activeTab === 'deadCode' }"
-          @click="activeTab = 'deadCode'"
-        >
-          Martwy Kod
-          <span class="nano-badge nano-badge-warn">{{ analysisData.deadCode?.deadNodes?.length || 0 }}</span>
+        <button type="button" class="nav-tab" :class="{ active: activeTab === 'dag' }" @click="activeTab = 'dag'">
+          Graf DAG
+          <span class="tab-badge font-mono">{{ moduleGraphData.nodes?.length || 0 }}</span>
         </button>
-        <button
-          class="nano-tab"
-          :class="{ 'is-active': activeTab === 'cycles' }"
-          @click="activeTab = 'cycles'"
-        >
-          Cykle
-          <span class="nano-badge" :class="analysisData.cycles?.length > 0 ? 'nano-badge-danger' : 'nano-badge-ok'">
-            {{ analysisData.cycles?.length || 0 }}
+        <button type="button" class="nav-tab" :class="{ active: activeTab === 'symbols' }" @click="activeTab = 'symbols'">
+          Symbole
+          <span class="tab-badge font-mono">{{ graphData.nodes?.length || 0 }}</span>
+        </button>
+        <button type="button" class="nav-tab" :class="{ active: activeTab === 'quality' }" @click="activeTab = 'quality'">
+          Złożoność &amp; V8
+        </button>
+        <button type="button" class="nav-tab" :class="{ active: activeTab === 'audit' }" @click="activeTab = 'audit'">
+          Audyt
+          <span class="tab-badge font-mono" :class="(analysisData.cycles?.length || 0) > 0 ? 'badge-err' : ''">
+            {{ auditBadgeCount }}
           </span>
         </button>
-        <button
-          class="nano-tab"
-          :class="{ 'is-active': activeTab === 'metrics' }"
-          @click="activeTab = 'metrics'"
-        >
-          Metryki
-        </button>
       </nav>
+
+      <!-- Utility Actions -->
+      <div class="util-actions">
+        <button type="button" class="hdr-btn hdr-icon" aria-label="Zmień motyw" @click="toggleTheme">
+          <svg v-if="isDark" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="5" />
+            <path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42" />
+          </svg>
+          <svg v-else viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+        </button>
+        <button type="button" class="hdr-btn hdr-icon font-mono" aria-label="Skróty klawiszowe" @click="showHelpModal = true">
+          ?
+        </button>
+      </div>
     </header>
 
-    <!-- Error Banner -->
-    <div v-if="errorMsg" class="nano-alert nano-alert-danger">
-      ⚠️ {{ errorMsg }}
+    <div v-if="errorMsg" class="nano-alert nano-alert-danger err-strip">
+      {{ errorMsg }}
     </div>
 
-    <!-- Main Workspace Area -->
     <main class="main-content">
-      <!-- 1. GRAPH VIEW -->
-      <div v-if="activeTab === 'graph'" class="view-panel graph-view">
-        <!-- Sidebar: Symbols List -->
+      <!-- 1. HEALTH OVERVIEW -->
+      <HealthOverview
+        v-if="activeTab === 'overview'"
+        :analysis="analysisData"
+        :module-graph="moduleGraphData"
+        :meta="reportMeta"
+        @select-file="(f) => handleSelectFile(f, true)"
+        @open-tab="(t) => (activeTab = t)"
+      />
+
+      <!-- 2. INTERACTIVE LAYERED DAG + CODE INSPECTOR -->
+      <div v-if="activeTab === 'dag'" class="split-workspace">
+        <DagGraphCanvas
+          :module-graph="moduleGraphData"
+          :selected-file="selectedFile"
+          @select-file="(f) => handleSelectFile(f, false)"
+        />
+        <CodeInspectorPanel
+          :file-metric="activeFileMetric"
+          :module-node="activeModuleNode"
+          :source-code="sourceCode"
+          :source-loading="sourceLoading"
+          @select-file="(f) => handleSelectFile(f, false)"
+          @close="clearInspector"
+        />
+      </div>
+
+      <!-- 3. SYMBOL CALL GRAPH EXPLORER -->
+      <div v-if="activeTab === 'symbols'" class="split-workspace">
         <aside class="symbols-sidebar">
-          <div class="sidebar-header">
+          <div class="sidebar-top">
             <input
-              v-model="searchQuery"
+              v-model="symbolSearch"
               type="text"
               class="nano-input"
               placeholder="Szukaj symbolu lub pliku..."
             />
-            <div class="filter-pills">
+            <div class="pill-row">
               <button
-                class="nano-btn nano-btn-sm"
-                :class="filterType === 'all' ? 'nano-btn-active' : 'nano-btn-ghost'"
-                @click="filterType = 'all'"
+                v-for="t in ['all', 'function', 'method', 'class', 'component']"
+                :key="t"
+                type="button"
+                class="pill-btn"
+                :class="{ active: symbolTypeFilter === t }"
+                @click="symbolTypeFilter = t"
               >
-                Wszystkie
-              </button>
-              <button
-                class="nano-btn nano-btn-sm"
-                :class="filterType === 'function' ? 'nano-btn-active' : 'nano-btn-ghost'"
-                @click="filterType = 'function'"
-              >
-                Funkcje
-              </button>
-              <button
-                class="nano-btn nano-btn-sm"
-                :class="filterType === 'component' ? 'nano-btn-active' : 'nano-btn-ghost'"
-                @click="filterType = 'component'"
-              >
-                Komponenty
+                {{ t === 'all' ? 'Wszystkie' : t }}
               </button>
             </div>
           </div>
-
           <div class="symbols-list nano-scrollbar">
-            <div
-              v-for="node in filteredNodes"
+            <button
+              v-for="node in filteredSymbols"
               :key="node.id"
+              type="button"
               class="symbol-row"
-              :class="{ 'is-selected': selectedNode?.id === node.id }"
-              @click="selectNode(node)"
+              :class="{ selected: selectedSymbol?.id === node.id }"
+              @click="handleSelectSymbol(node)"
             >
-              <span class="nano-badge" :class="'badge-' + node.type">{{ node.type }}</span>
-              <div class="symbol-info">
-                <div class="symbol-name">{{ node.name }}</div>
-                <div class="symbol-file">{{ node.file }}:{{ node.line }}</div>
+              <span class="type-dot" :class="`dot-${node.type}`">{{ node.type.slice(0, 3) }}</span>
+              <div class="sym-info">
+                <div class="sym-name font-mono">{{ node.name }}</div>
+                <div class="sym-meta font-mono text-muted">
+                  {{ node.file }}:{{ node.line }} · C={{ node.cyclomatic || 1 }} · B={{ node.blastRadius || 0 }}
+                </div>
               </div>
-            </div>
-            <div v-if="filteredNodes.length === 0" class="empty-list">
-              Brak pasujących symboli
-            </div>
+              <span v-if="node.isDead" class="dead-tag font-mono">dead</span>
+            </button>
           </div>
         </aside>
 
-        <!-- Center: Interactive Call Explorer -->
-        <section class="graph-canvas-container nano-scrollbar">
-          <div v-if="selectedNode" class="nano-card node-detail-panel">
-            <div class="nano-card-header">
-              <div class="detail-title">
-                <span class="nano-badge" :class="'badge-' + selectedNode.type">{{ selectedNode.type }}</span>
-                <h2>{{ selectedNode.name }}</h2>
-              </div>
-              <button class="nano-btn nano-btn-sm nano-btn-ghost" @click="clearSelection">✕</button>
-            </div>
-            <div class="nano-card-body">
-              <div class="detail-path font-mono">{{ selectedNode.file }}:{{ selectedNode.line }}</div>
-
-              <!-- Call Tree Inspector -->
-              <div class="call-tree-grid">
-                <!-- Inbound: Who calls this? -->
-                <div class="tree-col">
-                  <h3>Kto wywołuje ten symbol? ({{ selectedInEdges.length }})</h3>
-                  <div v-if="selectedInEdges.length === 0" class="empty-tree">
-                    Brak wywołań przychodzących (potencjalny punkt wejścia lub martwy kod)
-                  </div>
-                  <div
-                    v-for="e in selectedInEdges"
-                    :key="e.from + e.line"
-                    class="call-item"
-                  >
-                    <span class="text-success">↳</span>
-                    <span class="caller-id">{{ e.from }}</span>
-                    <span class="call-line">linia {{ e.line }}</span>
-                  </div>
-                </div>
-
-                <!-- Outbound: Who does this call? -->
-                <div class="tree-col">
-                  <h3>Co ten symbol wywołuje? ({{ selectedOutEdges.length }})</h3>
-                  <div v-if="selectedOutEdges.length === 0" class="empty-tree">
-                    Symbol nie wywołuje żadnych innych funkcji (liść grafu)
-                  </div>
-                  <div
-                    v-for="e in selectedOutEdges"
-                    :key="e.to + e.line"
-                    class="call-item"
-                  >
-                    <span class="text-danger">➜</span>
-                    <span class="callee-id">{{ e.to }}</span>
-                    <span class="call-type">[{{ e.type }}]</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Empty Canvas Prompt -->
-          <div v-else class="canvas-empty-state">
-            <div class="empty-icon">🕸️</div>
-            <h3>Wybierz symbol z listy po lewej stronie</h3>
-            <p class="text-muted">Code Lens prześledzi łańcuch wywołań wchodzących i wychodzących w czasie rzeczywistym.</p>
-          </div>
-        </section>
+        <CodeInspectorPanel
+          class="flex-inspector"
+          :file-metric="activeFileMetric"
+          :module-node="activeModuleNode"
+          :symbol-node="selectedSymbol"
+          :in-edges="selectedInEdges"
+          :out-edges="selectedOutEdges"
+          :source-code="sourceCode"
+          :source-loading="sourceLoading"
+          @select-file="(f) => handleSelectFile(f, true)"
+          @select-symbol-id="handleSelectSymbolId"
+          @close="clearInspector"
+        />
       </div>
 
-      <!-- 2. DEAD CODE VIEW -->
-      <div v-if="activeTab === 'deadCode'" class="view-panel table-view">
-        <div class="panel-header-bar">
-          <h2>💀 Wykryty Martwy Kod ({{ analysisData.deadCode?.deadNodes?.length || 0 }})</h2>
-          <span class="panel-subtitle">
-            Symbole, do których nie prowadzi żadna ścieżka od punktów wejściowych (indegree = 0 lub izolowane wyspy).
+      <!-- 4. COVERAGE & COMPLEXITY MATRIX -->
+      <div v-if="activeTab === 'quality'" class="table-pane nano-scrollbar">
+        <div class="pane-head">
+          <h2>Pokrycie Testami, Złożoność i Coupling ({{ sortedQualityRows.length }} plików)</h2>
+          <span class="text-muted pane-sub">
+            Kliknij nagłówek kolumny, aby posortować; kliknij wiersz, aby otworzyć podgląd w DAG.
           </span>
         </div>
 
-        <div class="nano-table-container">
-          <table class="nano-table">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th @click="toggleQualitySort('file')">Plik</th>
+              <th @click="toggleQualitySort('hotspotScore')">Ryzyko</th>
+              <th @click="toggleQualitySort('crapScore')">CRAP</th>
+              <th @click="toggleQualitySort('codeLoc')">LOC</th>
+              <th @click="toggleQualitySort('maxCyclomatic')">McCabe</th>
+              <th @click="toggleQualitySort('maxNesting')">Nest</th>
+              <th @click="toggleQualitySort('layer')">Warstwa</th>
+              <th @click="toggleQualitySort('instability')">Niestab. I</th>
+              <th @click="toggleQualitySort('blastRadius')">Blast</th>
+              <th @click="toggleQualitySort('coverageLinePct')">Pokrycie V8</th>
+              <th @click="toggleQualitySort('churnCommits')">Churn 90d</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="row in sortedQualityRows"
+              :key="row.file"
+              class="clickable-row"
+              @click="handleSelectFile(row.file, true)"
+            >
+              <td class="font-mono">{{ row.file }}</td>
+              <td class="font-mono" :class="row.hotspotScore >= 70 ? 'text-danger' : row.hotspotScore >= 40 ? 'text-warning' : 'text-success'">
+                {{ row.hotspotScore }}
+              </td>
+              <td class="font-mono">{{ row.crapScore }}</td>
+              <td class="font-mono text-muted">{{ row.codeLoc }}</td>
+              <td class="font-mono">{{ row.maxCyclomatic }}</td>
+              <td class="font-mono">{{ row.maxNesting }}</td>
+              <td class="font-mono">L{{ row.layer }}</td>
+              <td class="font-mono">{{ row.instability.toFixed(2) }}</td>
+              <td class="font-mono">{{ row.blastRadius }}</td>
+              <td class="font-mono">
+                <span v-if="row.coverageLinePct !== null" :class="row.coverageLinePct >= 70 ? 'text-success' : 'text-warning'">
+                  {{ row.coverageLinePct }}%
+                </span>
+                <span v-else-if="row.hasMatchingTest" class="text-info">para test.</span>
+                <span v-else class="text-muted">—</span>
+              </td>
+              <td class="font-mono text-muted">{{ row.churnCommits }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- 5. CYCLES, DEAD CODE, DUPLICATES & HYGIENE AUDIT -->
+      <div v-if="activeTab === 'audit'" class="table-pane nano-scrollbar audit-stack">
+        <!-- Cycles -->
+        <section class="nano-card audit-card">
+          <h3>Cykle Zależności ({{ analysisData.moduleCycles?.length || 0 }} modułowych · {{ analysisData.symbolCycles?.length || 0 }} funkcyjnych)</h3>
+          <div v-if="!(analysisData.cycles?.length)" class="ok-box text-success">
+            Graf modułów i wywołań jest w 100% acykliczny (DAG).
+          </div>
+          <div v-else class="cycle-grid">
+            <div v-for="(c, i) in analysisData.cycles" :key="i" class="cycle-item">
+              <div class="cycle-meta font-mono">
+                <span class="text-danger">[{{ c.level }}]</span> długość {{ c.length }}
+              </div>
+              <div class="cycle-path font-mono">{{ c.cycle.join(' → ') }}</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Dead Code -->
+        <section class="nano-card audit-card">
+          <h3>Martwy Kod ({{ analysisData.deadCode?.deadNodes?.length || 0 }} symboli · {{ analysisData.deadCode?.orphanFiles?.length || 0 }} plików-sierot)</h3>
+          <div v-if="!(analysisData.deadCode?.deadNodes?.length)" class="ok-box text-success">
+            Wszystkie symbole są osiągalne z punktów wejścia.
+          </div>
+          <table v-else class="data-table">
             <thead>
               <tr>
                 <th>Typ</th>
-                <th>Nazwa Symbolu</th>
-                <th>Plik i Pozycja</th>
-                <th>Referencje</th>
+                <th>Symbol</th>
+                <th>Plik</th>
                 <th>Przyczyna</th>
               </tr>
             </thead>
             <tbody>
               <tr
-                v-for="d in analysisData.deadCode?.deadNodes"
+                v-for="d in analysisData.deadCode.deadNodes"
                 :key="d.id"
+                class="clickable-row"
+                @click="handleSelectFile(d.file, true)"
               >
-                <td><span class="nano-badge" :class="'badge-' + d.type">{{ d.type }}</span></td>
+                <td class="font-mono">{{ d.type }}</td>
                 <td class="font-mono font-bold">{{ d.name }}</td>
                 <td class="font-mono text-muted">{{ d.file }}:{{ d.line }}</td>
-                <td class="text-muted">{{ d.inDegree }} in / {{ d.outDegree }} out</td>
                 <td class="text-warning">{{ d.reason }}</td>
-              </tr>
-              <tr v-if="!analysisData.deadCode?.deadNodes?.length">
-                <td colspan="5" class="empty-cell">🎉 Brak wykrytego martwego kodu! Wszystkie symbole są powiązane.</td>
               </tr>
             </tbody>
           </table>
-        </div>
-      </div>
+        </section>
 
-      <!-- 3. CYCLES VIEW -->
-      <div v-if="activeTab === 'cycles'" class="view-panel table-view">
-        <div class="panel-header-bar">
-          <h2>🔴 Wykryte Pętle i Cykle Wywołań ({{ analysisData.cycles?.length || 0 }})</h2>
-          <span class="panel-subtitle">
-            Cykliczne relacje wywołań (np. A wywołuje B, B wywołuje A) grożące pętlami nieskończonymi lub wyciekami pamięci.
-          </span>
-        </div>
-
-        <div v-if="analysisData.cycles?.length === 0" class="clean-state-box">
-          <div class="clean-icon">✅</div>
-          <h3>Graf jest w 100% acykliczny (DAG)!</h3>
-          <p>W analizowanym kodzie nie wykryto żadnych rekurencji wzajemnych ani zapętlonych łańcuchów.</p>
-        </div>
-
-        <div v-else class="cycles-list">
-          <div
-            v-for="(c, idx) in analysisData.cycles"
-            :key="idx"
-            class="nano-card cycle-card"
-          >
-            <div class="cycle-header">
-              <span class="cycle-num">Cykl #{{ idx + 1 }}</span>
-              <span class="cycle-len">Długość ścieżki: {{ c.length }}</span>
-            </div>
-            <div class="cycle-chain">
-              <div v-for="(nodeId, nIdx) in c.cycle" :key="nIdx" class="chain-step">
-                <span class="step-num">{{ nIdx + 1 }}.</span>
-                <span class="step-id">{{ nodeId }}</span>
-                <span v-if="nIdx < c.cycle.length - 1" class="step-arrow">↳</span>
+        <!-- Duplicate Blocks -->
+        <section class="nano-card audit-card">
+          <h3>Duplikaty Kodu ({{ analysisData.duplicates?.totalBlocks || 0 }} bloków · {{ analysisData.duplicates?.duplicationPct || 0 }}%)</h3>
+          <div v-if="!(analysisData.duplicates?.blocks?.length)" class="ok-box text-success">
+            Nie wykryto zduplikowanych bloków (≥ 6 linii).
+          </div>
+          <div v-else class="dup-list">
+            <div v-for="(b, idx) in analysisData.duplicates.blocks" :key="idx" class="dup-item">
+              <div class="dup-head font-mono">
+                <button type="button" class="link-btn" @click="handleSelectFile(b.fileA, true)">
+                  {{ b.fileA }}:{{ b.startLineA }}-{{ b.endLineA }}
+                </button>
+                <span class="text-muted">↔</span>
+                <button type="button" class="link-btn" @click="handleSelectFile(b.fileB, true)">
+                  {{ b.fileB }}:{{ b.startLineB }}-{{ b.endLineB }}
+                </button>
+                <span class="text-warning">({{ b.matchedLines }} linii)</span>
               </div>
+              <div class="dup-preview font-mono text-muted">{{ b.preview }}</div>
             </div>
           </div>
-        </div>
-      </div>
+        </section>
 
-      <!-- 4. METRICS VIEW -->
-      <div v-if="activeTab === 'metrics'" class="view-panel metrics-view">
-        <div class="nano-metric-grid">
-          <div class="nano-metric-card">
-            <div class="nano-metric-val">{{ analysisData.stats?.totalFiles || 0 }}</div>
-            <div class="nano-metric-label">Przeskanowane Pliki</div>
+        <!-- Ecosystem Hygiene -->
+        <section class="nano-card audit-card">
+          <h3>Higiena Kodu i Ekosystemu ({{ analysisData.hygieneIssues?.length || 0 }})</h3>
+          <div v-if="!(analysisData.hygieneIssues?.length)" class="ok-box text-success">
+            Brak naruszeń reguł higieny.
           </div>
-          <div class="nano-metric-card">
-            <div class="nano-metric-val">{{ analysisData.stats?.totalNodes || 0 }}</div>
-            <div class="nano-metric-label">Zadeklarowane Symbole</div>
-          </div>
-          <div class="nano-metric-card">
-            <div class="nano-metric-val">{{ analysisData.stats?.totalEdges || 0 }}</div>
-            <div class="nano-metric-label">Krawędzie Wywołań (Calls)</div>
-          </div>
-          <div class="nano-metric-card">
-            <div class="nano-metric-val" :class="analysisData.cycles?.length > 0 ? 'text-danger' : 'text-success'">
-              {{ analysisData.cycles?.length || 0 }}
-            </div>
-            <div class="nano-metric-label">Wykryte Cykle</div>
-          </div>
-        </div>
+          <table v-else class="data-table">
+            <thead>
+              <tr>
+                <th>Poziom</th>
+                <th>Reguła</th>
+                <th>Plik</th>
+                <th>Opis</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="(issue, idx) in analysisData.hygieneIssues"
+                :key="idx"
+                class="clickable-row"
+                @click="handleSelectFile(issue.file, true)"
+              >
+                <td class="font-mono" :class="issue.severity === 'error' ? 'text-danger' : issue.severity === 'warn' ? 'text-warning' : 'text-info'">
+                  {{ issue.severity.toUpperCase() }}
+                </td>
+                <td class="font-mono">{{ issue.rule }}</td>
+                <td class="font-mono text-muted">{{ issue.file }}:{{ issue.line }}</td>
+                <td>{{ issue.message }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
       </div>
     </main>
+
+    <!-- Keyboard Shortcuts Help Modal -->
+    <NanoModal
+      v-model:visible="showHelpModal"
+      title="Code Lens v2 — Skróty i Metryki"
+      size="md"
+      :show-footer="false"
+      draggable
+      storage-key="code-lens-help"
+    >
+      <div class="help-body">
+        <div class="help-row"><kbd>T</kbd><span>Przełącz motyw jasny / ciemny</span></div>
+        <div class="help-row"><kbd>?</kbd><span>Otwórz lub zamknij to okno pomocy</span></div>
+        <div class="help-row"><kbd>ESC</kbd><span>Zamknij aktywne okno modalne</span></div>
+        <hr class="help-sep" />
+        <p class="help-note font-mono">
+          CLI: clens ./projekt --coverage --ci --max-cycles=0 --min-score=70
+        </p>
+      </div>
+    </NanoModal>
   </div>
 </template>
 
@@ -410,98 +648,432 @@ onMounted(init);
 .app-header {
   display: flex;
   align-items: center;
-  gap: 16px;
-  height: 48px;
+  gap: 12px;
+  min-height: 52px;
+  padding: 0 14px;
   background: var(--nano-bg-card-elevated, #0f172a);
-  border-bottom: 1px solid var(--nano-border-subtle, rgba(255, 255, 255, 0.08));
-  padding: 0 16px;
+  border-bottom: 1px solid var(--nano-border-subtle, rgba(148, 163, 184, 0.14));
   user-select: none;
+  flex-shrink: 0;
 }
 
-.brand { display: flex; align-items: center; gap: 8px; }
-.brand-logo { font-size: 1.2rem; }
-.brand-title { display: flex; align-items: baseline; gap: 6px; }
-.brand-name { font-weight: 700; font-size: 0.95rem; color: var(--nano-state-active, #00f2fe); }
-.scan-bar { flex: 1; max-width: 550px; }
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: inherit;
+  text-decoration: none;
+  flex-shrink: 0;
+}
 
-.main-content { flex: 1; overflow: hidden; display: flex; }
-.graph-view { display: flex; width: 100%; height: 100%; }
+.brand-svg { color: var(--nano-state-active, #38bdf8); }
+.brand-name { font-weight: 800; font-size: 0.94rem; }
+
+.version-pill {
+  font-size: 0.68rem;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+  font-weight: 700;
+}
+
+.scan-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+
+.project-select-wrap {
+  width: 190px;
+  flex-shrink: 0;
+}
+
+.path-input {
+  width: 200px;
+  height: 36px;
+  font-size: 0.76rem;
+}
+
+.cov-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.76rem;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.static-pill {
+  font-size: 0.75rem;
+  color: var(--nano-text-muted, #94a3b8);
+}
+
+.hdr-btn {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--nano-border-subtle, rgba(148, 163, 184, 0.22));
+  background: transparent;
+  color: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.hdr-btn:hover {
+  border-color: var(--nano-state-active, #38bdf8);
+}
+
+.hdr-btn-primary {
+  background: var(--nano-state-active, #38bdf8);
+  color: #06101c;
+  border-color: transparent;
+}
+
+.hdr-icon {
+  width: 36px;
+  padding: 0;
+}
+
+.nav-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.nav-tab {
+  height: 36px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--nano-text-muted, #94a3b8);
+  font-size: 0.78rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.nav-tab:hover {
+  color: var(--nano-text-main, #f8fafc);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.nav-tab.active {
+  color: var(--nano-text-main, #f8fafc);
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.tab-badge {
+  font-size: 0.68rem;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+}
+
+.badge-err {
+  background: rgba(248, 113, 113, 0.22);
+  color: #f87171;
+}
+
+.util-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.err-strip {
+  margin: 8px 16px 0;
+}
+
+.main-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.split-workspace {
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  height: 100%;
+}
 
 .symbols-sidebar {
-  width: 320px;
-  background: var(--nano-bg-code, #0b1120);
-  border-right: 1px solid var(--nano-border-subtle, rgba(255, 255, 255, 0.08));
+  width: 360px;
+  border-right: 1px solid var(--nano-border-subtle, rgba(148, 163, 184, 0.14));
+  background: var(--nano-bg-code, #0b101b);
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
 }
-.sidebar-header {
+
+.sidebar-top {
   padding: 12px;
-  border-bottom: 1px solid var(--nano-border-subtle, rgba(255, 255, 255, 0.08));
+  border-bottom: 1px solid var(--nano-border-subtle, rgba(148, 163, 184, 0.12));
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
-.filter-pills { display: flex; gap: 4px; }
-.symbols-list { flex: 1; overflow-y: auto; }
+
+.pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.pill-btn {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--nano-border-subtle, rgba(148, 163, 184, 0.18));
+  background: transparent;
+  color: var(--nano-text-muted, #94a3b8);
+  font-size: 0.7rem;
+  cursor: pointer;
+}
+
+.pill-btn.active {
+  border-color: #38bdf8;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.symbols-list {
+  flex: 1;
+  overflow-y: auto;
+}
+
 .symbol-row {
+  width: 100%;
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
-  border-bottom: 1px solid var(--nano-border-subtle, rgba(255, 255, 255, 0.03));
+  border: none;
+  border-bottom: 1px solid var(--nano-border-subtle, rgba(148, 163, 184, 0.06));
+  background: transparent;
+  color: inherit;
+  text-align: left;
   cursor: pointer;
-  transition: background-color 0.1s;
 }
-.symbol-row:hover { background: var(--nano-bg-hover, rgba(255, 255, 255, 0.04)); }
-.symbol-row.is-selected {
-  background: color-mix(in srgb, var(--nano-state-active, #00f2fe) 12%, transparent);
-  border-left: 2px solid var(--nano-state-active, #00f2fe);
+
+.symbol-row:hover {
+  background: rgba(148, 163, 184, 0.06);
 }
-.symbol-info { overflow: hidden; }
-.symbol-name { font-size: 0.8rem; font-weight: 600; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
-.symbol-file { font-size: 0.68rem; color: var(--nano-text-muted, #64748b); font-family: monospace; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
-.empty-list { padding: 20px; text-align: center; color: var(--nano-text-muted, #64748b); font-size: 0.75rem; }
 
-.badge-function { background: rgba(59, 130, 246, 0.2); color: #60a5fa; }
-.badge-component { background: rgba(34, 197, 94, 0.2); color: #4ade80; }
-.badge-class { background: rgba(168, 85, 247, 0.2); color: #c084fc; }
-.badge-module { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
+.symbol-row.selected {
+  background: rgba(56, 189, 248, 0.14);
+}
 
-.graph-canvas-container { flex: 1; background: var(--nano-bg-app, #060911); overflow-y: auto; padding: 24px; }
-.canvas-empty-state { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; color: var(--nano-text-muted, #64748b); text-align: center; }
-.empty-icon { font-size: 3rem; margin-bottom: 12px; }
+.type-dot {
+  font-size: 0.65rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  padding: 2px 6px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
 
-.node-detail-panel { margin-bottom: 20px; }
-.detail-title { display: flex; align-items: center; gap: 10px; }
-.detail-title h2 { margin: 0; font-size: 1.15rem; color: var(--nano-text-main, #f8fafc); }
-.detail-path { font-size: 0.75rem; color: var(--nano-text-muted, #64748b); margin-bottom: 16px; }
+.dot-function { background: rgba(59, 130, 246, 0.2); color: #60a5fa; }
+.dot-method { background: rgba(14, 165, 233, 0.2); color: #38bdf8; }
+.dot-component { background: rgba(34, 197, 94, 0.2); color: #4ade80; }
+.dot-class { background: rgba(168, 85, 247, 0.2); color: #c084fc; }
+.dot-module { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
 
-.call-tree-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
-.tree-col h3 { font-size: 0.85rem; color: var(--nano-text-secondary, #cbd5e1); margin-bottom: 12px; padding-bottom: 6px; border-bottom: 1px solid var(--nano-border-subtle, rgba(255, 255, 255, 0.08)); }
-.empty-tree { font-size: 0.75rem; color: var(--nano-text-muted, #64748b); font-style: italic; }
-.call-item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; background: var(--nano-bg-card, rgba(255, 255, 255, 0.03)); border-radius: var(--nano-radius-sm, 4px); margin-bottom: 4px; font-size: 0.75rem; }
-.caller-id, .callee-id { font-family: monospace; color: var(--nano-text-main, #e2e8f0); word-break: break-all; }
-.call-line, .call-type { margin-left: auto; color: var(--nano-text-muted, #64748b); font-size: 0.68rem; }
+.sym-info {
+  flex: 1;
+  min-width: 0;
+}
 
-.table-view { flex: 1; display: flex; flex-direction: column; padding: 20px 24px; overflow-y: auto; }
-.panel-header-bar h2 { margin: 0; font-size: 1.1rem; color: var(--nano-text-main, #f8fafc); }
-.panel-subtitle { font-size: 0.78rem; color: var(--nano-text-muted, #94a3b8); margin-top: 4px; display: block; margin-bottom: 16px; }
-.empty-cell { text-align: center; padding: 30px; color: var(--nano-state-success, #4ade80); }
+.sym-name {
+  font-size: 0.78rem;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
-.clean-state-box { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 60px 0; text-align: center; color: var(--nano-text-muted, #94a3b8); }
-.clean-icon { font-size: 3rem; margin-bottom: 12px; }
+.sym-meta {
+  font-size: 0.68rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
-.cycles-list { display: flex; flex-direction: column; gap: 12px; }
-.cycle-card { border-color: rgba(239, 68, 68, 0.3); background: rgba(239, 68, 68, 0.05); }
-.cycle-card .nano-card-body { padding: 12px 16px; }
-.cycle-header { display: flex; justify-content: space-between; margin-bottom: 8px; }
-.cycle-num { font-weight: 700; color: #f87171; font-size: 0.85rem; }
-.cycle-len { font-size: 0.75rem; color: var(--nano-text-muted, #94a3b8); }
-.cycle-chain { display: flex; flex-direction: column; gap: 4px; }
-.chain-step { display: flex; align-items: center; gap: 8px; font-family: monospace; font-size: 0.75rem; }
-.step-num { color: var(--nano-text-muted, #64748b); }
-.step-id { color: var(--nano-text-main, #e2e8f0); }
-.step-arrow { color: #f87171; }
+.dead-tag {
+  font-size: 0.66rem;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(250, 204, 21, 0.16);
+  color: #facc15;
+}
 
-.metrics-view { padding: 24px; }
+.flex-inspector {
+  flex: 1;
+  width: auto;
+  max-width: none;
+}
+
+.table-pane {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px 24px 32px;
+}
+
+.pane-head h2 {
+  margin: 0 0 4px;
+  font-size: 1.08rem;
+}
+
+.pane-sub {
+  display: block;
+  font-size: 0.76rem;
+  margin-bottom: 14px;
+}
+
+.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+}
+
+.data-table th,
+.data-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--nano-border-subtle, rgba(148, 163, 184, 0.1));
+}
+
+.data-table th {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--nano-text-muted, #94a3b8);
+  cursor: pointer;
+  user-select: none;
+}
+
+.data-table th:hover {
+  color: var(--nano-state-active, #38bdf8);
+}
+
+.clickable-row { cursor: pointer; }
+.clickable-row:hover { background: rgba(56, 189, 248, 0.08); }
+
+.audit-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.audit-card {
+  padding: 16px 18px;
+}
+
+.audit-card h3 {
+  margin: 0 0 12px;
+  font-size: 0.94rem;
+}
+
+.ok-box {
+  font-size: 0.82rem;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(74, 222, 128, 0.08);
+  border: 1px solid rgba(74, 222, 128, 0.25);
+}
+
+.cycle-grid,
+.dup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cycle-item,
+.dup-item {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.06);
+  border: 1px solid var(--nano-border-subtle, rgba(148, 163, 184, 0.12));
+}
+
+.cycle-meta { font-size: 0.72rem; margin-bottom: 4px; }
+.cycle-path { font-size: 0.76rem; word-break: break-all; }
+
+.dup-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.76rem;
+  margin-bottom: 4px;
+}
+
+.link-btn {
+  border: none;
+  background: transparent;
+  color: #38bdf8;
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+}
+
+.dup-preview {
+  font-size: 0.72rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.help-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 0.84rem;
+}
+
+.help-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.help-row kbd {
+  min-width: 44px;
+  text-align: center;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--nano-border-subtle, rgba(148, 163, 184, 0.3));
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 0.75rem;
+}
+
+.help-sep {
+  border: none;
+  border-top: 1px solid var(--nano-border-subtle, rgba(148, 163, 184, 0.16));
+  margin: 4px 0;
+}
+
+.help-note {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--nano-text-muted, #94a3b8);
+}
 </style>

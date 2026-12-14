@@ -1,10 +1,12 @@
-/* Code Lens - Main Stylesheet (Integrated with @gkucmierz/nano-ui) */
+/* Code Lens v2 - Main Stylesheet (Integrated with @gkucmierz/nano-ui) */
 
 @import '@gkucmierz/nano-ui/style.css';
 
-/* ==========================================================================
-   Base Layout & Viewport Sizing
-   ========================================================================== */
+*:focus,
+*:focus-visible {
+  outline: none !important;
+}
+
 html,
 body,
 #app {
@@ -13,33 +15,35 @@ body,
   margin: 0;
   padding: 0;
   overflow: hidden;
-  background-color: var(--nano-bg-app, #09090b);
+  background-color: var(--nano-bg-app, #090b10);
   color: var(--nano-text-main, #f8fafc);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
 }
 
-/* ==========================================================================
-   Typography & Helper Utilities
-   ========================================================================== */
 .font-mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important;
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 .font-bold {
-  font-weight: 700 !important;
+  font-weight: 700;
 }
 
 .text-muted {
-  color: var(--nano-text-muted, #94a3b8) !important;
+  color: var(--nano-text-muted, #94a3b8);
 }
 
 .text-danger {
-  color: var(--nano-state-danger, #f87171) !important;
+  color: var(--nano-state-danger, #f87171);
 }
 
 .text-success {
-  color: var(--nano-state-success, #4ade80) !important;
+  color: var(--nano-state-success, #4ade80);
 }
 
 .text-warning {
-  color: var(--nano-state-warning, #facc15) !important;
+  color: var(--nano-state-warning, #facc15);
+}
+
+.text-info {
+  color: var(--nano-state-active, #38bdf8);
 }
