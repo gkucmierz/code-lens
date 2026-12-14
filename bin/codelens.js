@@ -2,77 +2,168 @@
 
 import path from 'node:path';
 import fs from 'node:fs';
-import { scanDirectoryFiles, parseFileSymbols } from '../src/core/parser.js';
-import { buildCallGraph } from '../src/core/graph.js';
-import { analyzeGraph } from '../src/core/analyzer.js';
+import { runProjectAnalysis } from '../src/core/analyzer.js';
 
-const targetDir = process.argv[2] ? path.resolve(process.argv[2]) : process.cwd();
+const parseCliArgs = (argv) => {
+  const args = {
+    target: null,
+    coverage: false,
+    json: false,
+    ci: false,
+    maxCycles: 0,
+    minScore: 0,
+    minCoverage: 0
+  };
 
-console.log(`\n🔍 [Code Lens] Scanning directory: ${targetDir}...\n`);
+  for (const raw of argv) {
+    if (raw === '--coverage' || raw === '-c') {
+      args.coverage = true;
+    } else if (raw === '--json') {
+      args.json = true;
+    } else if (raw === '--ci') {
+      args.ci = true;
+    } else if (raw.startsWith('--max-cycles=')) {
+      args.maxCycles = Math.max(0, Number(raw.split('=')[1]) || 0);
+    } else if (raw.startsWith('--min-score=')) {
+      args.minScore = Math.max(0, Math.min(100, Number(raw.split('=')[1]) || 0));
+    } else if (raw.startsWith('--min-coverage=')) {
+      args.minCoverage = Math.max(0, Math.min(100, Number(raw.split('=')[1]) || 0));
+    } else if (raw === '--help' || raw === '-h') {
+      console.log(`
+Code Lens v2 — Architectural Quality Auditor
+
+Usage:
+  clens [path] [options]
+
+Options:
+  --coverage, -c          Run native Node V8 test coverage (or ingest lcov.info)
+  --json                  Emit machine-readable JSON report
+  --ci                    Exit non-zero if quality gates fail
+  --max-cycles=<N>        Max allowed cycles in --ci mode (default: 0)
+  --min-score=<N>         Min required Health Score 0..100 in --ci mode (default: 0)
+  --min-coverage=<N>      Min required line coverage % in --ci mode (default: 0)
+  --help, -h              Show this help
+`);
+      process.exit(0);
+    } else if (!raw.startsWith('-') && !args.target) {
+      args.target = raw;
+    }
+  }
+  return args;
+};
+
+const cli = parseCliArgs(process.argv.slice(2));
+const targetDir = cli.target ? path.resolve(cli.target) : process.cwd();
 
 if (!fs.existsSync(targetDir)) {
   console.error(`❌ Path does not exist: ${targetDir}`);
   process.exit(1);
 }
 
-const startTime = Date.now();
-const files = scanDirectoryFiles(targetDir);
-
-if (files.length === 0) {
-  console.log(`⚠️ No .js, .mjs, or .vue files found in ${targetDir}`);
-  process.exit(0);
-}
-
-console.log(`📂 Found ${files.length} source files (.js, .mjs, .vue). Parsing AST...`);
-
-const parsedFiles = files.map(filePath => {
-  const relPath = path.relative(targetDir, filePath);
-  return parseFileSymbols(filePath, relPath);
+const report = runProjectAnalysis(targetDir, {
+  runCoverage: cli.coverage,
+  includeGitChurn: true
 });
 
-const graph = buildCallGraph(parsedFiles);
-const analysis = analyzeGraph(graph);
-const durationMs = Date.now() - startTime;
-
-console.log(`\n======================================================`);
-console.log(`📊 CODE LENS ANALYSIS REPORT (${durationMs}ms)`);
-console.log(`======================================================\n`);
-
-console.log(`Files scanned:      ${analysis.stats.totalFiles}`);
-console.log(`Symbols tracked:    ${analysis.stats.totalNodes}`);
-console.log(`Call connections:   ${analysis.stats.totalEdges}`);
-console.log(`Detected cycles:    ${analysis.cycles.length}`);
-console.log(`Dead symbols:       ${analysis.deadCode.deadNodes.length} (${(analysis.deadCode.deadRatio * 100).toFixed(1)}%)\n`);
-
-// 1. Report Cycles
-if (analysis.cycles.length > 0) {
-  console.log(`🔴 [CYCLES DETECTED] (${analysis.cycles.length})`);
-  analysis.cycles.forEach((c, idx) => {
-    console.log(`  [Cycle ${idx + 1}] (length: ${c.length})`);
-    console.log(`    ${c.cycle.join(' \n    ↳ ')}\n`);
-  });
+if (cli.json) {
+  console.log(JSON.stringify(report, null, 2));
 } else {
-  console.log(`✅ [CYCLES] Zero cycles detected in call graph!\n`);
-}
+  const { meta, analysis } = report;
+  const { health, moduleCycles, symbolCycles, deadCode, duplicates, hygieneIssues, coverage, testPairing, hotspots } = analysis;
 
-// 2. Report Dead Code
-if (analysis.deadCode.deadNodes.length > 0) {
-  console.log(`💀 [DEAD CODE CANDIDATES] (${analysis.deadCode.deadNodes.length})`);
-  const topDead = analysis.deadCode.deadNodes.slice(0, 30);
-  console.table(
-    topDead.map(d => ({
-      File: d.file,
-      Symbol: d.name,
-      Type: d.type,
-      Line: d.line,
-      Reason: d.inDegree === 0 ? 'Zero references' : 'Isolated from entry'
-    }))
-  );
-  if (analysis.deadCode.deadNodes.length > 30) {
-    console.log(`  ... and ${analysis.deadCode.deadNodes.length - 30} more dead symbols.`);
+  console.log(`\n================================================================`);
+  console.log(`🔍 CODE LENS v2 REPORT — ${meta.projectName} (${meta.durationMs}ms)`);
+  console.log(`================================================================`);
+  console.log(`Health Score:        ${health.score}/100 (Grade ${health.grade})`);
+  console.log(`Source / Test files: ${meta.prodFilesCount} src | ${meta.testFilesCount} tests | ${analysis.stats.totalCodeLoc} code LOC`);
+  console.log(`Module graph:        ${analysis.stats.moduleDependencies} imports | ${analysis.stats.maxLayer + 1} DAG layers`);
+  console.log(`Call graph:          ${analysis.stats.totalNodes} symbols | ${analysis.stats.totalEdges} edges`);
+  console.log(`Cycles:              ${moduleCycles.length} module | ${symbolCycles.length} symbol`);
+  console.log(`Dead symbols:        ${deadCode.deadNodes.length} (${(deadCode.deadRatio * 100).toFixed(1)}%) | Orphan files: ${deadCode.orphanFiles.length}`);
+  console.log(`Duplication:         ${duplicates.totalBlocks} blocks (${duplicates.duplicationPct}%)`);
+  console.log(`Hygiene issues:      ${hygieneIssues.length}`);
+  if (coverage.available && coverage.summary) {
+    console.log(`Coverage (${coverage.source}):   ${coverage.summary.linePct}% lines | ${coverage.summary.branchPct ?? 'n/a'}% branches | ${coverage.summary.funcPct ?? 'n/a'}% funcs`);
+  } else {
+    console.log(`Test pairing:        ${testPairing.pairedSourceFiles}/${testPairing.totalSourceFiles} files (${testPairing.testPairingPct}%) — run with --coverage for V8 line stats`);
   }
-} else {
-  console.log(`✅ [DEAD CODE] All symbols are reachable from entry points!\n`);
+
+  console.log('\n📊 Health Pillars:');
+  for (const p of health.pillars) {
+    console.log(`  - ${p.label.padEnd(24)} ${String(p.score).padStart(4)}/${p.max} (${p.pct}%)`);
+  }
+
+  if (moduleCycles.length > 0 || symbolCycles.length > 0) {
+    console.log(`\n🔴 CYCLES DETECTED (${moduleCycles.length} module, ${symbolCycles.length} symbol):`);
+    [...moduleCycles, ...symbolCycles].slice(0, 12).forEach((c, idx) => {
+      console.log(`  [${idx + 1}] (${c.level}, len ${c.length}): ${c.cycle.join(' -> ')}`);
+    });
+  } else {
+    console.log('\n✅ Zero circular dependencies detected (100% DAG)!');
+  }
+
+  if (hotspots.length > 0) {
+    console.log('\n🔥 Top Risk Hotspots:');
+    console.table(
+      hotspots.slice(0, 8).map((h) => ({
+        File: h.file,
+        Risk: h.hotspotScore,
+        CRAP: h.crapScore,
+        McCabe: h.maxCyclomatic,
+        Nest: h.maxNesting,
+        LOC: h.codeLoc,
+        Blast: h.blastRadius,
+        Cov: h.coverageLinePct !== null ? `${h.coverageLinePct}%` : (h.hasMatchingTest ? 'paired' : 'none')
+      }))
+    );
+  }
+
+  if (deadCode.deadNodes.length > 0) {
+    console.log(`\n💀 Dead Code Candidates (${deadCode.deadNodes.length}):`);
+    console.table(
+      deadCode.deadNodes.slice(0, 15).map((d) => ({
+        File: d.file,
+        Symbol: d.name,
+        Type: d.type,
+        Line: d.line
+      }))
+    );
+  }
+
+  if (duplicates.blocks.length > 0) {
+    console.log(`\n♻️ Duplicate Blocks (${duplicates.totalBlocks}):`);
+    duplicates.blocks.slice(0, 8).forEach((b, idx) => {
+      console.log(`  [${idx + 1}] ${b.matchedLines} lines: ${b.fileA}:${b.startLineA}-${b.endLineA} <-> ${b.fileB}:${b.startLineB}-${b.endLineB}`);
+    });
+  }
+
+  if (hygieneIssues.length > 0) {
+    console.log(`\n🧹 Hygiene Issues (${hygieneIssues.length}):`);
+    hygieneIssues.slice(0, 12).forEach((i) => {
+      console.log(`  [${i.severity.toUpperCase()}] ${i.file}:${i.line} (${i.rule}) — ${i.message}`);
+    });
+  }
+
+  console.log('\n🚀 Launch interactive UI: npm run dev\n');
 }
 
-console.log(`\n🚀 Launch UI visualizer: npm run dev`);
+if (cli.ci) {
+  const failures = [];
+  const totalCycles = report.analysis.cycles.length;
+  if (totalCycles > cli.maxCycles) {
+    failures.push(`Cycles ${totalCycles} > allowed ${cli.maxCycles}`);
+  }
+  if (report.analysis.health.score < cli.minScore) {
+    failures.push(`Health Score ${report.analysis.health.score} < minimum ${cli.minScore}`);
+  }
+  if (cli.minCoverage > 0) {
+    const linePct = report.analysis.coverage.available ? (report.analysis.coverage.summary?.linePct ?? 0) : 0;
+    if (linePct < cli.minCoverage) {
+      failures.push(`Line Coverage ${linePct}% < minimum ${cli.minCoverage}%`);
+    }
+  }
+  if (failures.length > 0) {
+    console.error(`❌ CI Quality Gate Failed:\n  - ${failures.join('\n  - ')}`);
+    process.exit(2);
+  }
+}
