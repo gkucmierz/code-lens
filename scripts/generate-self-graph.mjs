@@ -1,30 +1,39 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { scanDirectoryFiles, parseFileSymbols } from '../src/core/parser.js';
-import { buildCallGraph } from '../src/core/graph.js';
-import { analyzeGraph } from '../src/core/analyzer.js';
+import { runProjectAnalysis } from '../src/core/analyzer.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC_DIR = path.join(ROOT, 'public');
 fs.mkdirSync(PUBLIC_DIR, { recursive: true });
 
-const files = scanDirectoryFiles(ROOT);
-const parsed = files.map((f) => {
-  const rel = path.relative(ROOT, f).split(path.sep).join('/');
-  const sym = parseFileSymbols(f, rel);
-  delete sym.fullPath;
-  return sym;
+// Run self-analysis including V8 coverage if tests exist
+const report = runProjectAnalysis(ROOT, {
+  runCoverage: true,
+  includeGitChurn: false
 });
 
-const graph = buildCallGraph(parsed);
-const analysis = analyzeGraph(graph);
+// Embed sanitized source files for the public showcase inspector (capped at 40 KB per file)
+const sources = {};
+for (const modNode of report.moduleGraph.nodes) {
+  const absFile = path.join(ROOT, modNode.file);
+  if (fs.existsSync(absFile)) {
+    const stat = fs.statSync(absFile);
+    if (stat.size <= 45_000) {
+      const content = fs.readFileSync(absFile, 'utf-8');
+      if (!/\/Users\//.test(content)) {
+        sources[modNode.file] = content;
+      }
+    }
+  }
+}
 
 const payload = {
-  path: './code-lens (static AST snapshot)',
+  project: 'code-lens',
+  path: './code-lens (static AST & V8 showcase)',
   mode: 'static-showcase',
-  graph: graph.toJSON(),
-  analysis
+  ...report,
+  sources
 };
 
 const jsonStr = JSON.stringify(payload, null, 2);
@@ -33,4 +42,8 @@ if (/\/Users\//.test(jsonStr)) {
 }
 
 fs.writeFileSync(path.join(PUBLIC_DIR, 'self-graph.json'), jsonStr + '\n');
-console.log(`Generated public/self-graph.json (${payload.graph.nodes.length} nodes, ${payload.graph.edges.length} edges)`);
+console.log(
+  `Generated public/self-graph.json (Health ${report.analysis.health.score}/100 [${report.analysis.health.grade}], ` +
+  `${report.moduleGraph.nodes.length} files, ${report.graph.nodes.length} symbols, ` +
+  `cycles: ${report.analysis.cycles.length}, dead: ${report.analysis.deadCode.deadNodes.length})`
+);
