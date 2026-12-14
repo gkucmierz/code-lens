@@ -1,9 +1,9 @@
 {
   "name": "code-lens",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "homepage": "https://code-lens.7u.pl",
-  "description": "Architectural Call Graph, Cycle Detection & Dead Code Explorer for Vue 3 and Modern ES Modules",
+  "description": "Architectural Code Quality Auditor: Dual Dependency & Call Graph, Cycle Detection, V8 Coverage, Complexity Hotspots & Dead Code Explorer",
   "type": "module",
   "bin": {
     "codelens": "./bin/codelens.js",
@@ -15,20 +15,23 @@
     "build": "vite build",
     "preview": "vite preview --host",
     "cli": "node bin/codelens.js",
-    "test": "node --test tests/unit/*.test.js"
+    "test": "node --test tests/unit/*.test.js",
+    "test:coverage": "node --test --experimental-test-coverage tests/unit/*.test.js"
   },
   "dependencies": {
+    "@gkucmierz/algorithms": "^1.4.5",
+    "@gkucmierz/analytics": "^1.0.1",
     "@gkucmierz/dport": "^1.4.2",
     "@gkucmierz/local-seal": "^1.0.1",
-    "@gkucmierz/nano-ui": "^1.5.4",
+    "@gkucmierz/nano-ui": "^1.8.39",
     "@gkucmierz/utils": "^5.0.0",
+    "@vue/compiler-sfc": "^3.5.30",
     "acorn": "^8.14.0",
     "acorn-walk": "^8.3.4",
     "vue": "^3.5.30"
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^6.0.5",
-    "@vue/compiler-sfc": "^3.5.30",
     "vite": "^8.0.0"
   },
   "repository": {
